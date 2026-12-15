@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-import logging
-import os
-from pathlib import Path
 from typing import TYPE_CHECKING
 
 import torch
@@ -31,11 +28,6 @@ def _mega_moe_ops():
     built before that registration still ship the CANN provider bindings the
     public operator forwards to.
     """
-    from sglang.srt.environ import envs
-
-    if envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get():
-        return _mega_moe_xql, _get_symm_buffer_xql
-
     try:
         from sgl_kernel_npu.operators.moe import (
             get_symm_buffer_for_mega_moe,
@@ -47,68 +39,6 @@ def _mega_moe_ops():
             mega_moe,
         )
     return mega_moe, get_symm_buffer_for_mega_moe
-
-
-def _get_symm_buffer_xql(
-    group, *, dispatch_quant_mode, dispatch_quant_out_dtype, **kwargs
-):
-    from npu_ops_transformer.ops.mega_moe import get_symm_buffer_for_mega_moe
-
-    if dispatch_quant_mode != 4 or dispatch_quant_out_dtype != torch.float8_e4m3fn:
-        raise ValueError("The GLM limit-10 provider requires E4M3 MXFP8 dispatch")
-    vendors = os.environ.get("ASCEND_CUSTOM_OPP_PATH", "").split(os.pathsep)
-    if not any(
-        (Path(p) / "glm_swiglu_limit_10.sha256").is_file() for p in vendors if p
-    ):
-        raise RuntimeError(
-            "Load the GLM limit-10 MegaMoE vendor before starting SGLang"
-        )
-    buffer = get_symm_buffer_for_mega_moe(
-        group, dispatch_quant_mode=4, dispatch_quant_out_dtype=24, **kwargs
-    )
-    # All peer buffers must be registered before the first dispatch.
-    torch.distributed.barrier(group=group)
-    logging.getLogger(__name__).info(
-        "Initialized XQL MXFP8 MegaMoE (SwiGLU limit 10)"
-    )
-    return buffer
-
-
-def _mega_moe_xql(
-    *,
-    x,
-    topk_ids,
-    topk_weights,
-    l1_weights,
-    l2_weights,
-    sym_buffer,
-    l1_weights_sf,
-    l2_weights_sf,
-    l1_bias,
-    l2_bias,
-    x_active_mask,
-    activation,
-    activation_clamp=None,
-    **options,
-):
-    from npu_ops_transformer.ops.mega_moe import mega_moe
-
-    if activation != "swiglu" or activation_clamp != 10.0 or options:
-        raise ValueError("The XQL GLM kernel implements SwiGLU with limit 10 only")
-    if l1_bias is not None or l2_bias is not None or x_active_mask is not None:
-        raise ValueError(
-            "The XQL MXFP8 kernel requires bias-free experts and no active mask"
-        )
-    return mega_moe(
-        x,
-        topk_ids,
-        topk_weights.to(torch.bfloat16),
-        l1_weights,
-        l2_weights,
-        sym_buffer,
-        l1_weights_sf=l1_weights_sf,
-        l2_weights_sf=l2_weights_sf,
-    )
 
 
 def _get_symm_buffer(layer, x, config, state, quant_mode, quant_dtype):

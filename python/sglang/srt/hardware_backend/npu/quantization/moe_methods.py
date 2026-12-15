@@ -1332,14 +1332,7 @@ class NPUMXFP8MoEMethod(_NPUMoEMethodBase):
         # llm/probe_mxfp8_moe_nz.py): +1.4% decode, +3.8% prefill against a 0.2-
         # 0.3% noise floor, bit-identical outputs. Set
         # SGLANG_NPU_DISABLE_ACL_FORMAT_WEIGHT to fall back to plain ND.
-        # The XQL routed-expert kernel reads ND weights.
-        ascend_ops = getattr(getattr(layer, "dispatcher", None), "moe_ascend_ops_config", None)
-        if not (
-            envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
-            and ascend_ops is not None
-            and ascend_ops.uses_fused_op
-        ):
-            weight = npu_format_cast(weight)
+        weight = npu_format_cast(weight)
 
         # Both paths hand the grouped matmul weight [E, K, N] and scale
         # [E, K//64, N, 2] as strided transpose views — DO NOT call
