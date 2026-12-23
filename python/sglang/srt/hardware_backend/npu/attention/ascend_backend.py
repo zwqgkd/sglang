@@ -565,22 +565,22 @@ class AscendAttnBackend(AttentionBackend):
             isinstance(self.token_to_kv_pool, SWAKVPool)
             and self.token_to_kv_pool.swa_layer_nums > 0
         )
-        # Host-side consumers of the seq_lens CPU mirror (FIA, hybrid-SWA
-        # page mapping, MLA DCP, QFA); decode may go mirrorless only when
-        # none of them is active. Read by can_skip_eagle_decode_cpu_lens.
-        self.supports_mirrorless_eagle_decode = not (
-            self.use_fia
-            or self.is_hybrid_swa
-            or self.dsa_dcp_target
-            or self.dense_mla_dcp_target
-            or self.use_quant_flash_attn
-        )
 
         if not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
-            # FIA host IntArrays consume the CPU mirror; keep it on instead of
-            # crashing later. Hybrid SWA is allowed through for dsv4 experiments.
-            if self.use_fia and not (
-                self.use_quant_flash_attn or self.use_flash_mla or self.use_paged_mtp
+            # FIA host IntArrays and DCP paths consume the CPU mirror; keep it
+            # on instead of crashing later. Hybrid SWA is allowed through for
+            # dsv4 experiments.
+            if (
+                (
+                    self.use_fia
+                    and not (
+                        self.use_quant_flash_attn
+                        or self.use_flash_mla
+                        or self.use_paged_mtp
+                    )
+                )
+                or self.dsa_dcp_target
+                or self.dense_mla_dcp_target
             ):
                 logger.warning(
                     "SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0 is ignored: "
@@ -828,12 +828,20 @@ class AscendAttnBackend(AttentionBackend):
 
         if forward_batch.forward_mode.is_target_verify():
             spec_algorithm = forward_batch.spec_algorithm
-            if (
-                spec_algorithm is None or not spec_algorithm.is_dflash_family()
-            ) and self.forward_metadata.seq_lens_cpu_int is not None:
-                self.forward_metadata.seq_lens_cpu_int += int(
-                    forward_batch.spec_info.draft_token_num
-                )
+            if spec_algorithm is None or not spec_algorithm.is_dflash_family():
+                if self.forward_metadata.seq_lens_cpu_int is not None:
+                    self.forward_metadata.seq_lens_cpu_int += int(
+                        forward_batch.spec_info.draft_token_num
+                    )
+                else:
+                    # Mirrorless verify: apply the draft block to the device
+                    # lengths too (mirrors the CPU branch above and the graph
+                    # replay path). Without it attention under-reads the KV
+                    # that verify queries must attend to.
+                    self.forward_metadata.seq_lens = (
+                        self.forward_metadata.seq_lens
+                        + int(forward_batch.spec_info.draft_token_num)
+                    )
         elif (
             forward_batch.forward_mode.is_decode_or_idle()
             and forward_batch.spec_info is not None

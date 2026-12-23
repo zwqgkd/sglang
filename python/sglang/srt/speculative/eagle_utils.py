@@ -493,12 +493,18 @@ def eagle_prepare_for_verify(
         prepare_mamba_track_for_verify,
     ) = _PREPARE_FOR_VERIFY_DEPS
 
+    # Fallback bound is per-step only; cleared after ForwardBatch.init_new so it
+    # never outlives this verify on the ScheduleBatch.
+    use_fallback_bound = (
+        not batch.forward_mode.is_idle()
+        and getattr(batch, "max_seq_len_host", None) is None
+    )
     if not batch.forward_mode.is_idle():
         # Assign cache locations
         bs = len(batch.req_pool_indices)
         # Prefer the decode allocation bound: covers the verify window and
         # is not subject to overlap-lag on req.seqlen.
-        if getattr(batch, "max_seq_len_host", None) is None:
+        if use_fallback_bound:
             batch.max_seq_len_host = (
                 max((req.seqlen for req in batch.reqs), default=0)
                 + verify_input.draft_token_num
@@ -557,6 +563,8 @@ def eagle_prepare_for_verify(
         spec_mrope_positions=verify_input.prepared_mrope_positions,
         iteration_ids=verify_input.iteration_ids,
     )
+    if use_fallback_bound:
+        batch.max_seq_len_host = None
 
     # Run attention backend plan and cuda graph preparation
     can_run_cuda_graph = bool(
@@ -1343,8 +1351,7 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
     reqs = batch.reqs
     cur_kv_lens = cur_kv_lens_device
     nxt_kv_lens = nxt_kv_lens_device
-    # Page-aligned target: upper-bounds every length attention can read.
-    batch.max_seq_len_host = alloc_for_spec_decode(
+    alloc_for_spec_decode(
         tree_cache,
         req_to_token_pool,
         reqs=reqs,
@@ -1356,3 +1363,5 @@ def eagle_prepare_for_decode(batch: ScheduleBatch):
         num_needed_tokens=num_new_tokens,
         batch=batch,
     )
+    # Page-aligned target: upper-bounds every length attention can read.
+    batch.max_seq_len_host = max(target_lens, default=0)

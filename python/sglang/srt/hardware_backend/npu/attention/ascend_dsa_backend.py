@@ -1,8 +1,7 @@
 from __future__ import annotations
 
-import logging
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Iterable, Optional, Sequence
+from typing import TYPE_CHECKING, Optional
 
 import torch
 
@@ -28,15 +27,10 @@ from sglang.srt.layers.cp.padding import pad_local_rows
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_exec, get_spec
-from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
-from sglang.srt.utils import is_npu
+from sglang.srt.runtime_context import get_spec
 
 if TYPE_CHECKING:
-    from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
     from sglang.srt.model_executor.model_runner import ModelRunner
-
-_is_npu = is_npu()
 
 
 @dataclass(frozen=True)
@@ -122,8 +116,25 @@ class AscendDSAAttnBackend(AscendAttnBackend):
 
     def __init__(self, model_runner: ModelRunner, speculative_step_id: int = 0):
         super().__init__(model_runner, speculative_step_id=speculative_step_id)
-        # Physical page-table sizing still uses the existing host length mirror.
-        self.needs_cpu_seq_lens = True
+        # Opt out of the host length mirror only for verified Eagle topk=1
+        # configs when SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0. The base
+        # gate already keeps the mirror for DCP targets.
+        spec = get_spec()
+        spec_algorithm = model_runner.spec_algorithm
+        allow_mirrorless = (
+            not self.needs_cpu_seq_lens
+            and not envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get()
+            and not self.use_fia
+            and not self.is_hybrid_swa
+            and not self.use_quant_flash_attn
+            and not self.enable_sparsity_driven_kv_offload
+            and not spec.enable_multi_layer_eagle
+            # is_eagle() also matches FROZEN_KV_MTP, which is not verified here.
+            and spec_algorithm.is_eagle()
+            and not spec_algorithm.is_frozen_kv_mtp()
+            and (spec.speculative_eagle_topk or 1) == 1
+        )
+        self.needs_cpu_seq_lens = not allow_mirrorless
         hf_config = model_runner.model_config.hf_config
         self.dsa_index_kpool = get_dsa_index_kpool(hf_config)
 
@@ -136,12 +147,9 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             # Allocator pages own a whole index page; attention still reads
             # 128-token physical KV pages. Metadata inherits this value.
             self.page_size //= self.dsa_index_kpool
-        # DSA adds the sparsity-driven KV offload manager as a host consumer
-        # of the CPU mirror on top of the base-class exclusions.
-        self.supports_mirrorless_eagle_decode = (
-            self.supports_mirrorless_eagle_decode
-            and not self.enable_sparsity_driven_kv_offload
-        )
+            self.max_num_pages = (
+                self.max_kv_len + self.page_size - 1
+            ) // self.page_size
 
     def _create_forward_metadata(self) -> AscendDSAForwardMetadata:
         return AscendDSAForwardMetadata(page_size=self.page_size)
@@ -205,15 +213,6 @@ class AscendDSAAttnBackend(AscendAttnBackend):
             hint = getattr(forward_batch, "max_seq_len_host", None)
             if hint is None:
                 return self.max_kv_len
-            if int(hint) > self.max_kv_len:
-                # Unreachable: alloc_for_spec_decode raises on the same
-                # constraint first. Clamping would truncate the gather.
-                raise RuntimeError(
-                    f"Mirrorless decode allocation bound ({hint}) exceeds the "
-                    f"req_to_token row width ({self.max_kv_len}); the row width "
-                    "(get_req_to_token_row_width) must cover the decode-ahead "
-                    "and its page rounding."
-                )
             return int(hint)
         max_seq_len = int(
             forward_batch.seq_lens_cpu[: forward_batch.batch_size].max().item()
@@ -248,10 +247,7 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # --- prepare real_page_table metadata ---
         metadata.cache_lens_int32 = cache_lens
         if capture:
-            max_num_pages = max(
-                page_table.shape[1],
-                self.max_kv_len // self.page_size,
-            )
+            max_num_pages = max(page_table.shape[1], self.max_num_pages)
             metadata.real_page_table = torch.zeros(
                 (batch, max_num_pages), dtype=torch.int32, device=device
             )
@@ -374,7 +370,8 @@ class AscendDSAAttnBackend(AscendAttnBackend):
         # buffer, and a longer previous batch would leave stale page IDs.
         src_cols = page_table.shape[1]
         metadata.real_page_table[:, :src_cols].copy_(page_table)
-        metadata.real_page_table[:, src_cols:].fill_(0)
+        if src_cols < metadata.real_page_table.shape[1]:
+            metadata.real_page_table[:, src_cols:].fill_(0)
 
         # --- update kpool metadata ---
         if self.dsa_index_kpool > 1:
@@ -451,75 +448,6 @@ class AscendDSAAttnMultiStepDraftBackend(AscendAttnMultiStepDraftBackend):
     """Create an Ascend backend that generates DSA metadata for each draft decode step."""
 
     backend_cls = AscendDSAAttnBackend
-
-
-def _iter_leaf_attn_backends(
-    attn_backends: Sequence[AttentionBackend],
-) -> Iterable[AttentionBackend]:
-    """Expand multi-step draft and hybrid wrappers to their leaf backends."""
-    for backend in attn_backends:
-        if backend is None:
-            continue
-        full = getattr(backend, "full_attn_backend", None)
-        if full is not None:
-            # Hybrid wrapper: expand its full and linear leaves.
-            children = [full, getattr(backend, "linear_attn_backend", None)]
-        else:
-            # Multi-step draft wrapper, or a leaf backend itself.
-            children = getattr(backend, "attn_backends", None)
-        if children:
-            yield from _iter_leaf_attn_backends(children)
-        else:
-            yield backend
-
-
-def can_skip_eagle_decode_cpu_lens(
-    attn_backends: Sequence[AttentionBackend],
-    *,
-    draft_worker=None,
-) -> bool:
-    """Whether Ascend Eagle/NEXTN decode may omit the seq_lens CPU mirror.
-
-    Requires SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS=0; prefill, mixed
-    extend, multi-layer Eagle, TBO, and DCP keep the mirror.
-    """
-
-    def _disabled(reason: str) -> bool:
-        logging.info("Mirrorless Eagle decode disabled: %s", reason)
-        return False
-
-    if not _is_npu:
-        return False
-    if envs.SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS.get():
-        return _disabled("SGLANG_NPU_ATTN_BACKEND_NEEDS_CPU_SEQ_LENS is set")
-    if get_exec().overlap.enable_two_batch_overlap:
-        return _disabled("two-batch overlap is enabled")
-    if (get_spec().speculative_eagle_topk or 1) != 1:
-        return _disabled("speculative_eagle_topk != 1")
-    if draft_worker is not None and type(draft_worker).__name__ == "MultiLayerEagleWorkerV2":
-        # Name check avoids importing the worker stack; fails safe on rename.
-        return _disabled("multi-layer Eagle draft worker")
-
-    algo = SpeculativeAlgorithm.from_string(get_spec().speculative_algorithm)
-    if not algo.is_eagle():
-        return _disabled(f"non-Eagle algorithm {algo}")
-    leaves = list(_iter_leaf_attn_backends(attn_backends))
-    if not leaves:
-        return _disabled("no attention backend leaves")
-    # Backends declare supports_mirrorless_eagle_decode at construction;
-    # leaves without the declaration keep the mirror.
-    blocked = [
-        type(backend).__name__
-        for backend in leaves
-        if not getattr(backend, "supports_mirrorless_eagle_decode", False)
-    ]
-    if blocked:
-        return _disabled(f"backends keep the CPU mirror: {blocked}")
-    logging.info(
-        "Mirrorless Eagle decode enabled: decode-only batches skip the "
-        "seq_lens CPU mirror."
-    )
-    return True
 
 
 def _index_k_scale_cache(pool, layer_id: int):
