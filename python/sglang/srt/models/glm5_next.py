@@ -651,6 +651,14 @@ class Glm5NextLinearAttention(nn.Module):
         assert self.num_heads % head_shard_size == 0
         self.local_num_heads = divide(self.num_heads, head_shard_size)
 
+        from os import getenv
+
+        self._mkda_enabled = getenv("SGLANG_ASCEND_MEGA_KDA") == "1"
+        self._mkda_commit = (
+            self._mkda_enabled and getenv("SGLANG_ASCEND_MEGA_KDA_COMMIT") == "1"
+        )
+        self._mkda_packed = None
+
         projection_size = self.head_dim * self.num_heads
         self.replicate_o_proj = replicate_o_proj
         self.conv_size = config.linear_attn_config["short_conv_kernel_size"]
@@ -948,6 +956,180 @@ class Glm5NextLinearAttention(nn.Module):
             g_proj_states,
         )
 
+    def _mkda_pack(self):
+        import importlib
+        import torch_npu
+
+        h, n, d = self.hidden_size, self.local_num_heads, self.head_dim
+        p = n * d
+
+        def weight(layer, rows, cols, batched=False):
+            w = layer.weight.detach()
+            if torch_npu.get_npu_format(w) == 29:
+                w = torch_npu.npu_format_cast(w, 2)
+            prefix = (2,) if batched else ()
+            if tuple(w.shape) == prefix + (cols, rows):
+                w = w.transpose(-1, -2)
+            return w
+
+        def nz(w):
+            return torch_npu.npu_format_cast(w.contiguous(), 29)
+
+        # Split packed projections into the weights expected by MegaKDA.
+        if self.do_fuse_qkvbfg:
+            w = weight(self.fused_qkvbfg_a_proj, 3 * p + n + 2 * d, h)
+            qkv, beta, fa, ga = w.split((3 * p, n, d, d), dim=0)
+        else:
+            qkv = weight(self.qkv_proj, 3 * p, h)
+            if self.fuse_bfg:
+                w = weight(self.fused_bfg_a_proj, n + 2 * d, h)
+                beta, fa, ga = w.split((n, d, d), dim=0)
+            else:
+                beta = weight(self.b_proj, n, h)
+                fa = weight(self.f_a_proj, d, h)
+                ga = weight(self.g_a_proj, d, h)
+
+        if self.do_fuse_qkvbfg or self.fuse_bfg:
+            fb, gb = weight(self.fused_fg_b_proj, p, d, True).unbind(0)
+        else:
+            fb = weight(self.f_b_proj, p, d)
+            gb = weight(self.g_b_proj, p, d)
+
+        wo = weight(self.o_proj, h, p)
+        wc = self.attn.conv_weights
+
+        importlib.import_module(
+            "cann_ops_transformer_mega_recurrent_kda.ops.attention."
+            "mega_recurrent_kda.mega_recurrent_kda"
+        )
+
+        return torch.ops.cann_ops_transformer.mega_recurrent_kda.default, dict(
+            qkv_projection_weight=nz(qkv),
+            beta_projection_weight=nz(beta),
+            decay_projection_a_weight=nz(fa),
+            decay_projection_b_weight=nz(fb),
+            output_gate_projection_weight=None,
+            output_gate_a_projection_weight=nz(ga),
+            output_gate_b_projection_weight=nz(gb),
+            output_projection_weight=nz(wo),
+            output_norm_weight=self.o_norm.weight.detach().float().contiguous(),
+            conv1d_weight=wc.detach().t().bfloat16().contiguous(),
+            A_log=self.A_log.detach().reshape(n).float().contiguous(),
+            dt_bias=self.dt_bias.detach().reshape(n, d).float().contiguous(),
+            scale=d ** -0.5,
+            lower_bound=float(self.attn.lower_bound),
+            rms_norm_eps=float(self.o_norm.eps),
+        )
+
+    def _forward_mega_kda(self, x, batch):
+        from sglang.srt.layers import radix_linear_attention as radix
+
+        get = getattr(radix, "get_attn_backend", None)
+        top = get() if get else getattr(batch, "attn_backend", None)
+        be = getattr(top, "linear_attn_backend", top)
+
+        meta = be.forward_metadata
+        cu = meta.query_start_loc
+        b = cu.shape[0] - 1
+        steps = batch.spec_info.draft_token_num
+        cache = be.state_layer_cache(self.attn.layer_id)
+        conv, state = cache.conv[0], cache.temporal
+
+        if self._mkda_packed is None:
+            self._mkda_packed = self._mkda_pack()
+
+        op, weights = self._mkda_packed
+        _cap = torch.npu.is_current_stream_capturing()
+        if _cap and batch.ragged_verify_layout is None and x.shape[0] == b * steps:
+            # Keep one full interval per padded verify row.
+            cu = be.cached_cuda_graph_verify_query_start_loc[: b + 1]
+
+        if self._mkda_commit:
+            if getattr(cache, "kda_replay_u", None) is None:
+                raise RuntimeError("MegaKDA Commit requires a replay pool")
+            # Warmup and capture may share a batch. Record the remap in the graph.
+            prep = getattr(batch, "_glm5_mkda_commit_prep", None)
+            if (
+                prep is None
+                or prep[0] != b
+                or prep[1] != steps
+                or prep[5] != _cap
+            ):
+                _slot_base = be.state_pool.size + 1
+                # Replay may pad any row. Eager validates the actual indices.
+                if _cap and _slot_base + b > min(state.shape[0], conv.shape[0]):
+                    raise ValueError(
+                        f"MegaKDA capture requires at least {b} padding slots"
+                    )
+                _raw32 = meta.mamba_cache_indices[:b].to(torch.int32)
+                _safe_idx = torch.where(
+                    _raw32 > 0,
+                    _raw32,
+                    _slot_base
+                    + torch.arange(b, device=x.device, dtype=torch.int32),
+                )
+                prep = (
+                    b,
+                    steps,
+                    _safe_idx,
+                    torch.full(
+                        (b,), steps, device=x.device, dtype=torch.int32
+                    ),
+                    cu.to(dtype=torch.int32).contiguous(),
+                    _cap,
+                )
+                batch._glm5_mkda_commit_prep = prep
+            return op(
+                hidden_states=x.contiguous(),
+                checkpoint_state=state,
+                conv_state=conv,
+                state_indices=prep[2],
+                conv_num_accepted_tokens=prep[3],
+                cu_seqlens=prep[4],
+                replay_u=cache.kda_replay_u,
+                replay_k=cache.kda_replay_k,
+                replay_decay=cache.kda_replay_decay,
+                **weights,
+            )[0]
+
+        # The frames path keeps one state per draft step.
+        tmp = cache.intermediate_ssm
+        src = meta.mamba_cache_indices[:b].long()
+        dst = be.verify_intermediate_state_indices[:b].long()
+        cv = conv.index_select(0, src).contiguous()
+        cv[:, :3].copy_(cv[:, -3:].clone())
+        base = state.index_select(0, src).float().contiguous()
+        shape = (b, self.local_num_heads, steps, self.head_dim)
+
+        out, cv_out, u, k, decay = op(
+            hidden_states=x.contiguous(),
+            checkpoint_state=base,
+            conv_state=cv,
+            state_indices=torch.arange(
+                b, device=x.device, dtype=torch.int32),
+            conv_num_accepted_tokens=torch.ones(
+                b, device=x.device, dtype=torch.int32),
+            cu_seqlens=cu.to(dtype=torch.int32).contiguous(),
+            replay_u=torch.zeros(
+                shape, device=x.device, dtype=torch.float32),
+            replay_k=torch.zeros(
+                shape, device=x.device, dtype=torch.float16),
+            replay_decay=torch.zeros(
+                shape, device=x.device, dtype=torch.float32),
+            **weights)
+
+        frames = tmp.new_empty((b, steps, *base.shape[1:]))
+        for t in range(steps):
+            base = (base * decay[:, :, t].unsqueeze(-2)
+                    + u[:, :, t].unsqueeze(-1)
+                    * k[:, :, t].float().unsqueeze(-2))
+            frames[:, t].copy_(base)
+
+        tmp.index_copy_(0, dst, frames)
+        conv.index_copy_(0, src, cv_out)
+
+        return out
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -966,6 +1148,10 @@ class Glm5NextLinearAttention(nn.Module):
 
         gathered_rows = hidden_states.shape[0]
         hidden_states = cp_interleave_to_sequence_order(hidden_states, forward_batch)
+
+        if self._mkda_enabled and forward_batch.forward_mode.is_target_verify():
+            out = self._forward_mega_kda(hidden_states, forward_batch)
+            return cp_sequence_to_interleave_order(out, forward_batch, gathered_rows)
 
         if self.do_fuse_qkvbfg:
             mixed_qkv, beta, forget_gate, g_proj_states = self.forward_qkvbfg_fused(
