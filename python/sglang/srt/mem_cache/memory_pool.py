@@ -715,6 +715,10 @@ class MambaPool:
         intermediate_ssm_u: Optional[torch.Tensor] = None
         intermediate_ssm_k: Optional[torch.Tensor] = None
         intermediate_ssm_g: Optional[torch.Tensor] = None
+        # Replay pools use [layer, slot, head, token, dim].
+        kda_replay_u: Optional[torch.Tensor] = None
+        kda_replay_k: Optional[torch.Tensor] = None
+        kda_replay_decay: Optional[torch.Tensor] = None
 
     def _detect_conv_window_axis(
         self, conv_state_shape: List[Tuple[int, int]], win_len: int
@@ -849,6 +853,12 @@ class MambaPool:
         )
         num_mamba_layers = len(mamba_layer_ids)
         self.mamba_layer_ids = list(mamba_layer_ids)
+        use_kda_commit = (
+            _is_npu
+            and speculative_num_draft_tokens is not None
+            and os.getenv("SGLANG_ASCEND_MEGA_KDA") == "1"
+            and os.getenv("SGLANG_ASCEND_MEGA_KDA_COMMIT") == "1"
+        )
 
         self.size = size
         self.device = device
@@ -915,9 +925,24 @@ class MambaPool:
                     max_slots=max_slots,
                 )
             else:
+                # One scratch slot per row keeps graph padding indices distinct.
+                num_kda_pad_rows = 0
+                if use_kda_commit:
+                    from sglang.srt.model_executor.cuda_graph_config import Backend
+                    from sglang.srt.runtime_context import get_exec
+
+                    # The runner filters decode buckets after pool allocation.
+                    cfg = get_exec().graph.cuda_graph_config
+                    decode = cfg.decode if cfg is not None else None
+                    num_kda_pad_rows = (
+                        max(decode.bs)
+                        if decode and decode.bs and decode.backend != Backend.DISABLED
+                        else spec_state_size
+                    )
+                pool_shape = (num_mamba_layers, size + 1 + num_kda_pad_rows)
                 conv_state = [
                     torch.zeros(
-                        size=(num_mamba_layers, size + 1) + conv_shape,
+                        size=pool_shape + conv_shape,
                         dtype=conv_dtype,
                         device=device,
                     )
@@ -943,10 +968,15 @@ class MambaPool:
                     conv_state = _init_amx_conv_state(conv_state)
 
                 temporal_state = torch.zeros(
-                    size=(num_mamba_layers, size + 1) + temporal_state_shape,
+                    size=pool_shape + temporal_state_shape,
                     dtype=ssm_dtype,
                     device=device,
                 )
+                if use_kda_commit:
+                    import torch_npu
+
+                    # Five-dimensional NPU pools can default to NCDHW.
+                    torch_npu.npu_format_cast_(temporal_state, torch_npu.Format.ND)
 
             # GDN ReplaySSM ring buffers (slice 1a). Allocated only when the
             # flag is on; otherwise left as None so the legacy State is
@@ -954,6 +984,27 @@ class MambaPool:
             # ring (--enable-linear-replayssm) or the spec-verify ring
             # (--enable-linear-replayssm-spec) shares this allocation.
             replayssm_d = replayssm_k = replayssm_g = None
+            kda_replay_u = kda_replay_k = kda_replay_decay = None
+            if use_kda_commit:
+                import torch_npu
+
+                capacity = 1 << (speculative_num_draft_tokens - 1).bit_length()
+                replay_shape = (
+                    *temporal_state.shape[:2],
+                    temporal_state_shape[0],
+                    capacity,
+                    temporal_state_shape[-1],
+                )
+                kda_replay_u = torch.zeros(
+                    replay_shape, dtype=torch.float32, device=device
+                )
+                kda_replay_k = torch.zeros(
+                    replay_shape, dtype=torch.float16, device=device
+                )
+                kda_replay_decay = torch.zeros_like(kda_replay_u)
+
+                for pool in (kda_replay_u, kda_replay_k, kda_replay_decay):
+                    torch_npu.npu_format_cast_(pool, torch_npu.Format.ND)
             replayssm_rawv = replayssm_rawk = replayssm_beta = None
             replayssm_cursor = None
             if self.replayssm_is_mamba2:
@@ -1245,6 +1296,9 @@ class MambaPool:
                     intermediate_ssm_u=intermediate_ssm_u_cache,
                     intermediate_ssm_k=intermediate_ssm_k_cache,
                     intermediate_ssm_g=intermediate_ssm_g_cache,
+                    kda_replay_u=kda_replay_u,
+                    kda_replay_k=kda_replay_k,
+                    kda_replay_decay=kda_replay_decay,
                     replayssm_d=replayssm_d,
                     replayssm_k=replayssm_k,
                     replayssm_g=replayssm_g,

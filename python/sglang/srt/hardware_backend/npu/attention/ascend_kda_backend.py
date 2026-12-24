@@ -663,6 +663,95 @@ class AscendKDAAttnBackend(KDAAttnBackend):
         return dense.unsqueeze(0) if has_leading_singleton else dense
 
 
+class _KdaCommitRunner:
+    def __init__(self, buffers):
+        from cann_ops_transformer_commit_recurrent_kda import commit_recurrent_kda
+        from sglang.srt.model_executor.cuda_graph_config import (
+            Backend,
+            Phase,
+            check_cuda_graph_backend,
+        )
+        from sglang.srt.runtime_context import get_spec
+
+        self.draft_token_num = get_spec().speculative_num_draft_tokens
+        if self.draft_token_num is None or self.draft_token_num <= 0:
+            raise ValueError("MegaKDA Commit requires a positive draft token count")
+
+        self.op = commit_recurrent_kda
+        self.use_graph = any(
+            check_cuda_graph_backend(Phase.DECODE, mode)
+            for mode in (Backend.FULL, Backend.BREAKABLE)
+        )
+        self.pools = tuple(x.view(-1, *x.shape[2:]) for x in buffers)
+        self.layers, self.slots = buffers[0].shape[:2]
+        self.device = buffers[0].device
+        self.offsets = torch.arange(
+            self.layers, device=self.device, dtype=torch.int32
+        )[:, None] * self.slots
+        self.graphs = {}
+
+    def rows(self, slots):
+        return (self.offsets + slots[None, :]).flatten()
+
+    def run(self, slots, steps):
+        rows = self.rows(slots)
+        counts = (steps + 1).repeat(self.layers)
+        self.op(*self.pools, counts, rows)
+        return rows, counts
+
+    def capture(self, batch, caller):
+        side = torch.npu.Stream()
+        graph = torch.npu.NPUGraph()
+
+        # Zero accepted tokens keep warmup and capture side-effect free.
+        slots = torch.arange(batch, dtype=torch.int32, device=self.device)
+        steps = torch.full((batch,), -1, dtype=torch.int32, device=self.device)
+
+        side.wait_stream(caller)
+        with torch.npu.stream(side):
+            self.run(slots, steps)
+        side.synchronize()
+
+        with torch.npu.graph(graph, stream=side):
+            controls = self.run(slots, steps)
+
+        caller.wait_stream(side)
+        return graph, slots, steps, side, controls
+
+    def submit(self, slots, steps):
+        if not self.use_graph or torch.npu.is_current_stream_capturing():
+            self.run(slots, steps)
+            return
+
+        batch = slots.numel()
+        entry = self.graphs.get(batch)
+        if entry is None:
+            entry = self.capture(batch, torch.npu.current_stream())
+            self.graphs[batch] = entry
+
+        graph, dst, last = entry[:3]
+        dst.copy_(slots)
+        last.copy_(steps)
+        graph.replay()
+
+    def track(self, working, targets, steps):
+        active = torch.nonzero(steps >= 0).flatten()
+
+        if not active.numel():
+            return False
+
+        src = self.rows(working.index_select(0, active)).long()
+        targets = targets.index_select(0, active).to(torch.int32)
+        dst = self.rows(targets).long()
+
+        # Snapshot the source before the working commit updates it.
+        for pool in self.pools:
+            pool.index_copy_(0, dst, pool.index_select(0, src))
+
+        self.submit(targets, steps.index_select(0, active).to(torch.int32))
+        return True
+
+
 class AscendKDAHybridLinearAttnBackend:
     """KDA-specific hybrid backend with strided destination state mover.
 
@@ -716,29 +805,66 @@ class AscendKDAHybridLinearAttnBackend:
 
                 conv_states = mamba_caches.conv[0]
                 ssm_states = mamba_caches.temporal
-                intermediate_state_cache = mamba_caches.intermediate_ssm
                 dst_indices_tensor = state_indices_tensor.to(torch.int32)
-                src_indices_tensor = torch.arange(
-                    dst_indices_tensor.shape[0],
-                    device=dst_indices_tensor.device,
-                    dtype=torch.int32,
-                )
-                last_steps = last_correct_step_indices.to(torch.int32)
-
-                move_intermediate_cache_kda(
-                    ssm_states,
-                    intermediate_state_cache,
-                    dst_indices_tensor,
-                    src_indices_tensor,
-                    last_steps,
-                    h_block_size=1,
-                )
-                draft_token_num = intermediate_state_cache.shape[2]
+                use_commit = getattr(mamba_caches, "kda_replay_u", None) is not None
                 has_conv_snapshots = getattr(
                     self.linear_attn_backend,
                     "supports_speculative_conv_state_snapshots",
                     False,
                 )
+                if not use_commit or has_conv_snapshots:
+                    src_indices_tensor = torch.arange(
+                        dst_indices_tensor.shape[0],
+                        device=dst_indices_tensor.device,
+                        dtype=torch.int32,
+                    )
+                last_steps = last_correct_step_indices.to(torch.int32)
+
+                if use_commit:
+                    buffers = (
+                        ssm_states,
+                        mamba_caches.kda_replay_u,
+                        mamba_caches.kda_replay_k,
+                        mamba_caches.kda_replay_decay,
+                    )
+
+                    signature = tuple(
+                        (x.data_ptr(), x.shape, x.stride(), x.dtype, x.device)
+                        for x in buffers
+                    )
+
+                    cached = getattr(self, "_mkda_submitter", None)
+
+                    if cached is None or cached[0] != signature:
+                        cached = self._mkda_submitter = (signature, [])
+
+                    caller = torch.npu.current_stream()
+
+                    for stream, runner in cached[1]:
+                        if stream == caller:
+                            break
+                    else:
+                        runner = _KdaCommitRunner(buffers)
+                        cached[1].append((caller, runner))
+
+                    if mamba_track_indices is not None and not runner.track(
+                        dst_indices_tensor, mamba_track_indices, mamba_steps_to_track
+                    ):
+                        mamba_track_indices = None
+
+                    runner.submit(dst_indices_tensor, last_steps)
+                    draft_token_num = runner.draft_token_num
+                else:
+                    intermediate_state_cache = mamba_caches.intermediate_ssm
+                    draft_token_num = intermediate_state_cache.shape[2]
+                    move_intermediate_cache_kda(
+                        ssm_states,
+                        intermediate_state_cache,
+                        dst_indices_tensor,
+                        src_indices_tensor,
+                        last_steps,
+                        h_block_size=1,
+                    )
                 if has_conv_snapshots:
                     intermediate_conv_window_cache = (
                         mamba_caches.intermediate_conv_window[0]
@@ -755,14 +881,15 @@ class AscendKDAHybridLinearAttnBackend:
                     mamba_track_indices = mamba_track_indices.to(torch.int32)
                     mamba_steps_to_track = mamba_steps_to_track.to(torch.int32)
 
-                    move_intermediate_cache_kda(
-                        ssm_states,
-                        intermediate_state_cache,
-                        mamba_track_indices,
-                        src_indices_tensor,
-                        mamba_steps_to_track,
-                        h_block_size=1,
-                    )
+                    if not use_commit:
+                        move_intermediate_cache_kda(
+                            ssm_states,
+                            intermediate_state_cache,
+                            mamba_track_indices,
+                            src_indices_tensor,
+                            mamba_steps_to_track,
+                            h_block_size=1,
+                        )
 
                     if has_conv_snapshots:
                         speculative_state_scatter(
