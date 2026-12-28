@@ -18,7 +18,6 @@ from sglang.srt.layers.attention.linear.kda_backend import (
 )
 from sglang.srt.layers.radix_linear_attention import RadixLinearAttention
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
-from sglang.srt.model_executor.forward_mode import ForwardMode
 
 
 @dataclass
@@ -146,7 +145,6 @@ class _AscendKDAExtendKernel:
         return_intermediate_states: bool = False,
         flash_plan_cache: Optional[dict] = None,
         flash_host_lengths: Optional[list[int]] = None,
-        flash_req_pool_indices_cpu: Optional[torch.Tensor] = None,
         **kwargs,
     ):
         chunk_size = 64
@@ -200,18 +198,6 @@ class _AscendKDAExtendKernel:
             version = None if cache_indices.is_inference() else cache_indices._version
             state_index_key = ("state_indices", cache_indices, version, num_sequences)
             state_indices = flash_plan_cache.get(state_index_key)
-            # The scheduler allocates a state slot to each live prefill request.
-            # The CPU mirror lets us rule out request-table padding (row 0).
-            if (
-                state_indices is None
-                and flash_req_pool_indices_cpu is not None
-                and flash_req_pool_indices_cpu.device.type == "cpu"
-                and flash_req_pool_indices_cpu.numel() == num_sequences
-                and flash_req_pool_indices_cpu.min().item() > 0
-            ):
-                slots = cache_indices[:num_sequences].to(torch.long)
-                state_indices = (slots, slots, None)
-                flash_plan_cache[state_index_key] = state_indices
         if state_indices is None:
             source_indices = cache_indices[:num_sequences].to(torch.long)
             # Padded rows use slot zero for the gather and are excluded from writeback.
@@ -503,14 +489,6 @@ class AscendKDAAttnBackend(KDAAttnBackend):
                 forward_batch.extend_seq_lens_cpu
                 if flash_plan_cache is not None
                 and forward_batch.forward_mode.is_extend_without_speculative()
-                and forward_batch.tbo_parent_token_range is None
-                else None
-            ),
-            flash_req_pool_indices_cpu=(
-                forward_batch.req_pool_indices_cpu
-                if flash_plan_cache is not None
-                and forward_batch.forward_mode == ForwardMode.EXTEND
-                and forward_batch.spec_info is None
                 and forward_batch.tbo_parent_token_range is None
                 else None
             ),

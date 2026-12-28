@@ -14,7 +14,6 @@ from sglang.srt.hardware_backend.npu.attention.ascend_kda_backend import (
 )
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.linear.kda_backend import KDAKernelDispatcher
-from sglang.srt.model_executor.forward_mode import ForwardMode
 from sglang.test.test_utils import CustomTestCase
 
 
@@ -149,9 +148,11 @@ class TestAscendFlashKDA(CustomTestCase):
             dt_bias=randn((channels,)).float() - 2, lower_bound=-5.0,
         )
         batch = SimpleNamespace(
-            forward_mode=ForwardMode.EXTEND,
-            spec_info=None,
-            req_pool_indices_cpu=torch.tensor([1, 2], device="cpu"),
+            forward_mode=SimpleNamespace(
+                is_target_verify=lambda: False,
+                is_draft_extend_v2=lambda: False,
+                is_extend_without_speculative=lambda: True,
+            ),
             extend_prefix_lens=torch.tensor([0, 512], device="npu"),
             extend_seq_lens_cpu=[65, 129],
             tbo_parent_token_range=None,
@@ -187,14 +188,7 @@ class TestAscendFlashKDA(CustomTestCase):
             if enable:
                 kernel.flash_kda = Mock(wraps=kernel.flash_kda)
                 kernel.flash_kda_metadata = Mock(wraps=kernel.flash_kda_metadata)
-                with patch.object(
-                    torch.Tensor,
-                    "nonzero",
-                    side_effect=AssertionError("Live prefill rows should skip nonzero"),
-                ):
-                    out = backend.forward_extend(layer, batch, projection, gate, beta)
-            else:
-                out = backend.forward_extend(layer, batch, projection, gate, beta)
+            out = backend.forward_extend(layer, batch, projection, gate, beta)
             torch.npu.synchronize()
             if not enable:
                 out_ref, cache_ref = out, cache
