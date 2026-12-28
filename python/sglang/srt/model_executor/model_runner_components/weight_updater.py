@@ -538,8 +538,19 @@ def _unpaired_weight_halves_error(model: torch.nn.Module) -> Optional[str]:
 
 def _model_load_weights_direct(model, named_tensors: List[Tuple[str, torch.Tensor]]):
     params_dict = dict(model.named_parameters())
-    for name, tensor in named_tensors:
-        default_weight_loader(params_dict[name], tensor)
+    mutated = False
+    try:
+        for name, tensor in named_tensors:
+            default_weight_loader(params_dict[name], tensor)
+            mutated = True
+    finally:
+        if mutated:
+            # Direct writes bypass post-load hooks. Refresh any packed copies
+            # even if a later parameter in the payload fails to load.
+            for module in model.modules():
+                refresh = getattr(module, "_refresh_after_direct_weight_update", None)
+                if refresh is not None:
+                    refresh()
 
 
 def _engine_rank():

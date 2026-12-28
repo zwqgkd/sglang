@@ -1,6 +1,7 @@
 """Ascend 950 MegaMoE inputs for a replicated MXFP8 shared MLP."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -37,6 +38,15 @@ class MegaMoEForward:
         if self.padding is not None:
             x = x.masked_fill(self.padding, 0)
         return x.contiguous(), ids.int().contiguous(), weights.float().contiguous(), None
+
+
+@torch.inference_mode()
+def _refresh_shared_weights(weights, args, format_cast):
+    # Direct updates mutate Parameters in place. Scales are views, but NZ
+    # weights can be separate allocations referenced by captured graphs.
+    for i, weight in enumerate(weights, 1):
+        packed = args[f"shared_l{i}_weights"][0]
+        packed.copy_(format_cast(weight.T.unsqueeze(0)))
 
 
 def shared_expert_args(shared, config, format_cast=None):
@@ -88,6 +98,14 @@ def shared_expert_args(shared, config, format_cast=None):
         args[f"shared_l{i}_weights"] = [w if format_cast is None else format_cast(w)]
         args[f"shared_l{i}_weights_sf"] = [sf.view(torch.float8_e8m0fnu)]
     shared._mega_moe_cache = (sources, format_cast, args)
+    # XQL uses ND views that already share storage with the parameters.
+    shared._refresh_after_direct_weight_update = (
+        partial(
+            _refresh_shared_weights, (gate_up.weight, down.weight), args, format_cast
+        )
+        if format_cast is not None
+        else None
+    )
     return args
 
 
