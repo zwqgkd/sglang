@@ -213,6 +213,12 @@ class TestAscendFlashKDA(CustomTestCase):
                 self.assertIs(
                     repeated_call.kwargs["cu_seqlens"], first_call.kwargs["cu_seqlens"]
                 )
+                workspace = first_call.kwargs.get("workspace")
+                if workspace is not None:
+                    self.assertIs(repeated_call.kwargs["workspace"], workspace)
+                    plan = next(iter(metadata.ascend_flash_kda_plans.values()))
+                    self.assertIs(plan.workspace, workspace)
+                    self.assertEqual(len(plan.state_indices), 1)
                 self.assert_precision(
                     "same forward state", cache.temporal[[3, 1]], cache_ref.temporal[[3, 1]]
                 )
@@ -227,6 +233,8 @@ class TestAscendFlashKDA(CustomTestCase):
                 self.assert_precision("next forward output", following, out_ref)
                 self.assertEqual(kernel.flash_kda_metadata.call_count, 2)
                 self.assertIsNot(kernel.flash_kda.call_args.args[5], first_call.args[5])
+                if workspace is not None:
+                    self.assertIsNot(kernel.flash_kda.call_args.kwargs["workspace"], workspace)
 
 
 if __name__ == "__main__":
