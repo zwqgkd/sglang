@@ -2279,14 +2279,16 @@ class AscendAttnBackend(AttentionBackend):
         q_nope, q_pe = q, q_rope
         k_nope, k_pe = self.token_to_kv_pool.get_kv_buffer(layer.layer_id)
 
-        # The BF16 MLA interface needs explicit zero RoPE tensors.
         if (
             self.qk_rope_head_dim == 0
             and not self.token_to_kv_pool.dsa_kv_cache_store_fp8
         ):
-            if is_npu_arch35():
+            if is_npu_arch35() and self.dcp_size == 1:
+                # A5 SparseFlashAttention supports omitting RoPE for paged MLA.
+                q_pe = k_pe = None
+            elif is_npu_arch35():
                 k_pe = self._a5_zero_rope(k_nope, (*k_nope.shape[:-1], 64))
-                q_pe = self._a5_zero_rope(q_nope, (q.shape[0], layer.tp_q_head_num, 64))
+                q_pe = q_nope.new_zeros((q.shape[0], layer.tp_q_head_num, 64))
             else:
                 k_pe = k_nope.new_zeros((*k_nope.shape[:-1], 64))
                 q_pe = q_nope.new_zeros((q.shape[0], layer.tp_q_head_num, 64))
