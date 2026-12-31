@@ -27,6 +27,146 @@ def use_mega_moe_xql() -> bool:
     return envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get()
 
 
+def configure_xql_prefill_capacity(runner, draft_worker) -> None:
+    """Size the shared XQL EP buffer before target or draft first uses it."""
+    from sglang.srt.hardware_backend.npu.utils import is_npu_arch35
+    from sglang.srt.layers.cp.base import is_interleave
+    from sglang.srt.layers.cp.padding import get_cp_padding_align_size
+    from sglang.srt.layers.layer_boundary.contracts import BatchVariant
+    from sglang.srt.layers.layer_boundary.layout import (
+        CpTransportPolicy,
+        TokenAxis,
+        resolve_cp_transport_policy,
+    )
+    from sglang.srt.layers.moe.token_dispatcher.ascend_ops import AscendOpsDispatcher
+    from sglang.srt.model_executor.cuda_graph_config import Backend
+    from sglang.srt.runtime_context import (
+        get_exec,
+        get_parallel,
+        get_schedule,
+        max_speculative_num_draft_tokens,
+    )
+    from sglang.srt.speculative.spec_info import SpeculativeAlgorithm
+    from sglang.srt.utils.common import ceil_align, ceil_div
+
+    parallel = get_parallel()
+    schedule = get_schedule()
+    execution = get_exec()
+    graphs = execution.graph.cuda_graph_config
+    if (
+        not is_npu_arch35()
+        or graphs is None
+        or graphs.prefill.backend != Backend.DISABLED
+        or execution.overlap.enable_two_batch_overlap
+        or execution.moe.is_ep_offset_joiner
+        or parallel.attn_dp_enabled
+        or parallel.moe_tp_size != 1
+        or not schedule.chunked_prefill_size
+        or schedule.chunked_prefill_size <= 0
+        or schedule.enable_mixed_chunk
+    ):
+        return
+
+    group = parallel.moe_ep_group.device_group
+    if group in get_resources().buffers.get(_BUFFER_NAME, {}):
+        return
+    models = [runner.model]
+    width = parallel.attn_cp_size
+    cp = width > 1
+    alignment = 1
+    unsplit = 0
+    if cp:
+        if not (
+            parallel.enable_prefill_cp
+            and is_interleave()
+            and parallel.attn_tp_size == parallel.pp_size == 1
+            and width == parallel.moe_ep_size
+            and parallel.moe_ep_group.ranks == parallel.attn_cp_group.ranks
+            and resolve_cp_transport_policy() is CpTransportPolicy.ATTN_CP_EQUAL
+        ):
+            return
+        alignment = get_cp_padding_align_size()
+        unsplit = width - 1  # Short extends bypass CP.
+        if not runner.spec_algorithm.is_none():
+            if (
+                runner.spec_algorithm != SpeculativeAlgorithm.EAGLE
+                or draft_worker is None
+            ):
+                return
+            layout = draft_worker.draft_parallel_layout
+            drafts = draft_worker._draft_model_runners()
+            tokens = max_speculative_num_draft_tokens()
+            if (
+                layout is None
+                or layout.disable_cp
+                or layout.local_dp
+                or not drafts
+                or not tokens
+                or not schedule.max_running_requests
+            ):
+                return
+            models.extend(draft.model for draft in drafts)
+            unsplit = max(unsplit, schedule.max_running_requests * tokens)
+        if parallel.enable_cp_tp_group_sharing and any(
+            getattr(model, "prepare_cp_inputs", None) is None for model in models
+        ):
+            return
+    else:
+        width = parallel.attn_tp_size
+        if not (
+            runner.model_config.hf_text_config.model_type == "glm_moe_dsa"
+            and runner.spec_algorithm.is_none()
+            and width > 1
+            and width == parallel.dcp_size == parallel.moe_ep_size
+            and parallel.moe_ep_group.ranks == parallel.attn_tp_group.ranks
+        ):
+            return
+
+    dispatchers = set()
+    sharded = set()
+    for model in models:
+        for layer in model.modules():
+            dispatcher = getattr(layer, "dispatcher", None)
+            if (
+                isinstance(dispatcher, AscendOpsDispatcher)
+                and dispatcher.ep_group is group
+                and dispatcher.moe_ascend_ops_config.uses_fused_op
+            ):
+                dispatchers.add(dispatcher)
+            boundary = getattr(layer, "ffn_boundary", None)
+            experts = getattr(getattr(layer, "mlp", None), "experts", None)
+            dispatcher = getattr(experts, "dispatcher", None)
+            if boundary is None or not isinstance(dispatcher, AscendOpsDispatcher):
+                continue
+            paths = boundary.plan.paths
+            if cp:
+                if paths.keys() - {BatchVariant.ORDINARY, BatchVariant.CONTEXT_PARALLEL}:
+                    return
+                path = paths.get(BatchVariant.CONTEXT_PARALLEL)
+                if path and TokenAxis.ATTN_CP in path.entry.input_rows.sharded:
+                    sharded.add(dispatcher)
+            elif paths and all(
+                TokenAxis.ATTN_TP in path.entry.input_rows.sharded
+                for path in paths.values()
+            ):
+                sharded.add(dispatcher)
+
+    if not dispatchers or not dispatchers <= sharded:
+        return
+    if any(d.moe_ascend_ops_config.prefill != "fused_op" for d in dispatchers):
+        return
+    full = max(d._fused_full_prefill_capacity for d in dispatchers)
+    capacity = max(ceil_align(ceil_div(full, width), alignment), unsplit)
+    if capacity < full:
+        for dispatcher in dispatchers:
+            dispatcher.set_fused_prefill_capacity(capacity)
+        logging.getLogger(__name__).info(
+            "XQL MegaMoE prefill capacity per rank reduced from %d to %d tokens",
+            full,
+            capacity,
+        )
+
+
 def _mega_moe_ops():
     """Resolve (mega_moe, get_symm_buffer_for_mega_moe).
 

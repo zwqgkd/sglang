@@ -222,6 +222,7 @@ class AscendOpsDispatcher(BaseDispatcher):
             self._fused_prefill_capacity = (
                 prefill_capacity if is_arch35 else min(prefill_capacity, 4096)
             )
+            self._fused_full_prefill_capacity = self._fused_prefill_capacity
         if self.moe_ascend_ops_config.decode == "fused_op":
             decode_capacity = envs.SGLANG_DEEPEP_NUM_MAX_DISPATCH_TOKENS_PER_RANK.get()
             if decode_capacity <= 0 or (not is_arch35 and decode_capacity > 4096):
@@ -232,6 +233,9 @@ class AscendOpsDispatcher(BaseDispatcher):
                 )
             self._fused_decode_capacity = decode_capacity
 
+        self._update_fused_buffer_capacity()
+
+    def _update_fused_buffer_capacity(self) -> None:
         # One shared EP buffer for both phases. The provider registers peermem
         # per process group, so creating a second buffer on the same group makes
         # the MegaMoE tiling fail with "Failed to get peermem base".
@@ -243,6 +247,10 @@ class AscendOpsDispatcher(BaseDispatcher):
             )
             if capacity
         )
+
+    def set_fused_prefill_capacity(self, capacity: int) -> None:
+        self._fused_prefill_capacity = capacity
+        self._update_fused_buffer_capacity()
 
     def set_quant_config(self, quant_config: dict) -> None:
         """Store quantization settings used by the routing kernels."""

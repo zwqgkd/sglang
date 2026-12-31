@@ -1240,6 +1240,14 @@ class Scheduler(
             and self.tp_worker.model_runner.token_to_kv_pool_allocator is not None
         ):
             return
+        if _is_npu and envs.SGLANG_NPU_USE_MEGA_MOE_XQL.get():
+            from sglang.srt.hardware_backend.npu.moe.mega_moe import (
+                configure_xql_prefill_capacity,
+            )
+
+            configure_xql_prefill_capacity(
+                self.tp_worker.model_runner, self.draft_worker
+            )
         preloaded_weights_bytes = self.tp_worker.preloaded_weights_bytes
         if self.draft_worker is not None:
             preloaded_weights_bytes += self.draft_worker.preloaded_weights_bytes
